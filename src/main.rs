@@ -1,5 +1,5 @@
-// Legend Type CLI — nano/vim-like terminal editor. Zero AI. Everything configurable.
-// Ctrl+S save · Ctrl+X cut · Ctrl+Q quit · Ctrl+R run · Ctrl+O open · Ctrl+U update
+// Legend Type CLI - nano/vim-like terminal editor. Optional AI (off by default). Everything configurable.
+// Ctrl+S save | Ctrl+X cut | Ctrl+Q quit | Ctrl+R run | Ctrl+O open | Ctrl+U update
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{
@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const VERSION: &str = "1.0.0";
+const VERSION: &str = "1.1.0";
 const REPO: &str = "mathurMaster47/LegendTypeCLI";
 
 // ---------- colours ----------
@@ -87,6 +87,13 @@ struct Config {
     mouse: bool,
     bindings: HashMap<String, String>,
     run_overrides: HashMap<String, String>,
+    ai_enabled: bool, ai_autocomplete: bool, ai_provider: String,
+    groq_key: String, groq_model: String, groq_complete_model: String,
+    gemini_key: String, gemini_model: String, gemini_complete_model: String,
+    ollama_url: String, ollama_model: String, ollama_complete_model: String,
+    custom_base_url: String, custom_key: String,
+    custom_model: String, custom_complete_model: String,
+    hf_token: String, hf_model: String, hf_complete_model: String,
 }
 const ACTIONS: &[(&str, &str, &str)] = &[
     ("save", "Save", "ctrl+s"),
@@ -113,6 +120,8 @@ const ACTIONS: &[(&str, &str, &str)] = &[
     ("comment", "Toggle comment", "alt+/"),
     ("duplicate", "Duplicate line", "ctrl+d"),
     ("delete_line", "Delete line", "alt+d"),
+    ("ai_complete", "AI complete", "alt+a"),
+    ("ai_chat", "AI chat (ask about file)", "alt+c"),
 ];
 fn default_bindings() -> HashMap<String, String> {
     ACTIONS.iter().map(|(a, _, d)| (a.to_string(), d.to_string())).collect()
@@ -129,6 +138,17 @@ impl Default for Config {
             auto_indent: true, auto_close: true, current_line: true, show_footer: true,
             output_height: 8, cursor_style: "block".into(), vim_keys: false, mouse: true,
             bindings: default_bindings(), run_overrides: HashMap::new(),
+            ai_enabled: false, ai_autocomplete: false, ai_provider: "groq".into(),
+            groq_key: String::new(), groq_model: "openai/gpt-oss-120b".into(),
+            groq_complete_model: "openai/gpt-oss-20b".into(),
+            gemini_key: String::new(), gemini_model: "gemini-3.8-flash".into(),
+            gemini_complete_model: "gemini-3.1-flash-lite".into(),
+            ollama_url: "http://localhost:11434".into(),
+            ollama_model: "llama3.2".into(), ollama_complete_model: String::new(),
+            custom_base_url: "https://api.openai.com/v1".into(), custom_key: String::new(),
+            custom_model: String::new(), custom_complete_model: String::new(),
+            hf_token: String::new(), hf_model: "openai/gpt-oss-120b".into(),
+            hf_complete_model: "openai/gpt-oss-20b".into(),
         };
         c.apply_theme("Legend Dark");
         c
@@ -180,6 +200,25 @@ impl Config {
                     "cursor_style" => c.cursor_style = v.into(),
                     "vim_keys" => c.vim_keys = v == "true",
                     "mouse" => c.mouse = v == "true",
+                    "ai_enabled" => c.ai_enabled = v == "true",
+                    "ai_autocomplete" => c.ai_autocomplete = v == "true",
+                    "ai_provider" => c.ai_provider = v.into(),
+                    "groq_key" => c.groq_key = v.into(),
+                    "groq_model" => c.groq_model = v.into(),
+                    "groq_complete_model" => c.groq_complete_model = v.into(),
+                    "gemini_key" => c.gemini_key = v.into(),
+                    "gemini_model" => c.gemini_model = v.into(),
+                    "gemini_complete_model" => c.gemini_complete_model = v.into(),
+                    "ollama_url" => c.ollama_url = v.into(),
+                    "ollama_model" => c.ollama_model = v.into(),
+                    "ollama_complete_model" => c.ollama_complete_model = v.into(),
+                    "custom_base_url" => c.custom_base_url = v.into(),
+                    "custom_key" => c.custom_key = v.into(),
+                    "custom_model" => c.custom_model = v.into(),
+                    "custom_complete_model" => c.custom_complete_model = v.into(),
+                    "hf_token" => c.hf_token = v.into(),
+                    "hf_model" => c.hf_model = v.into(),
+                    "hf_complete_model" => c.hf_complete_model = v.into(),
                     _ => {
                         if let Some(a) = k.strip_prefix("bind.") {
                             c.bindings.insert(a.to_string(), v.to_string());
@@ -189,6 +228,16 @@ impl Config {
                     }
                 }
             }
+        }
+        if c.groq_model.trim().is_empty()
+            || c.groq_model.trim() == "llama-3.3-70b-versatile"
+            || c.groq_model.trim() == "llama-3.1-8b-instant" {
+            c.groq_model = "openai/gpt-oss-120b".into();
+        }
+        if c.groq_complete_model.trim().is_empty()
+            || c.groq_complete_model.trim() == "llama-3.3-70b-versatile"
+            || c.groq_complete_model.trim() == "llama-3.1-8b-instant" {
+            c.groq_complete_model = "openai/gpt-oss-20b".into();
         }
         c
     }
@@ -214,11 +263,33 @@ impl Config {
         kv("cursor_style", &self.cursor_style);
         kv("vim_keys", &self.vim_keys.to_string());
         kv("mouse", &self.mouse.to_string());
+        kv("ai_enabled", &self.ai_enabled.to_string());
+        kv("ai_autocomplete", &self.ai_autocomplete.to_string());
+        kv("ai_provider", &self.ai_provider);
+        kv("groq_key", &self.groq_key);
+        kv("groq_model", &self.groq_model);
+        kv("groq_complete_model", &self.groq_complete_model);
+        kv("gemini_key", &self.gemini_key);
+        kv("gemini_model", &self.gemini_model);
+        kv("gemini_complete_model", &self.gemini_complete_model);
+        kv("ollama_url", &self.ollama_url);
+        kv("ollama_model", &self.ollama_model);
+        kv("ollama_complete_model", &self.ollama_complete_model);
+        kv("custom_base_url", &self.custom_base_url);
+        kv("custom_key", &self.custom_key);
+        kv("custom_model", &self.custom_model);
+        kv("custom_complete_model", &self.custom_complete_model);
+        kv("hf_token", &self.hf_token);
+        kv("hf_model", &self.hf_model);
+        kv("hf_complete_model", &self.hf_complete_model);
         for (a, _, _) in ACTIONS {
             if let Some(b) = self.bindings.get(*a) { kv(&format!("bind.{a}"), b); }
         }
         for (e, cmd) in &self.run_overrides { kv(&format!("run.{e}"), cmd); }
-        let _ = fs::write(p, s);
+        let _ = fs::write(&p, s);
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt;
+          let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600)); }
     }
     fn binding(&self, action: &str) -> String {
         self.bindings.get(action).cloned().unwrap_or_default()
@@ -578,11 +649,193 @@ fn version_tuple(v: &str) -> (u64, u64, u64) {
     (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
 }
 
+// ---------- AI providers (all OpenAI-compatible chat completions) ----------
+// Groq, Gemini, Ollama (local), Hugging Face router, or any custom
+// OpenAI-compatible endpoint (OpenAI, OpenRouter, ...). Keys come from
+// Settings, environment variables, or ~/.config/la-discoteca.env, and are
+// never printed or logged; they reach curl via a 0600 temp config file.
+const AI_PROVIDERS: [(&str, &str); 5] = [
+    ("groq", "Groq"), ("gemini", "Gemini"), ("ollama", "Ollama"),
+    ("huggingface", "Hugging Face"), ("custom", "Custom"),
+];
+fn ai_provider_label(cfg: &Config) -> &'static str {
+    AI_PROVIDERS.iter().find(|(id, _)| *id == cfg.ai_provider)
+        .map(|(_, label)| *label).unwrap_or("Groq")
+}
+fn env_file_value(needles: &[&str]) -> Option<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let text = std::fs::read_to_string(
+        PathBuf::from(home).join(".config/la-discoteca.env")).ok()?;
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches("export ").trim();
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim().to_uppercase();
+            if needles.iter().all(|n| k.contains(n)) {
+                let v = v.trim().trim_matches('"').trim_matches('\'');
+                if !v.is_empty() { return Some(v.to_string()); }
+            }
+        }
+    }
+    None
+}
+fn ai_key(cfg: &Config) -> Option<String> {
+    let (field, envs, needles): (&str, &[&str], &[&str]) = match cfg.ai_provider.as_str() {
+        "gemini" => (&cfg.gemini_key, &["GEMINI_API_KEY", "GOOGLE_API_KEY"], &["GEMINI", "KEY"]),
+        "huggingface" => (&cfg.hf_token, &["HF_TOKEN", "HUGGINGFACE_API_KEY"], &["HF", "TOKEN"]),
+        "custom" => (&cfg.custom_key, &[], &[]),
+        "ollama" => return None,
+        _ => (&cfg.groq_key, &["GROQ_API_KEY"], &["GROQ", "KEY"]),
+    };
+    if !field.trim().is_empty() { return Some(field.trim().to_string()); }
+    for e in envs {
+        if let Ok(k) = std::env::var(e) {
+            if !k.trim().is_empty() { return Some(k.trim().to_string()); }
+        }
+    }
+    if needles.is_empty() { None } else { env_file_value(needles) }
+}
+fn chat_url(base: &str) -> String {
+    let b = base.trim().trim_end_matches('/');
+    if b.ends_with("/chat/completions") { b.to_string() }
+    else { format!("{b}/chat/completions") }
+}
+/// (url, key, model) for the selected provider; `complete` picks the fast model.
+fn ai_endpoint(cfg: &Config, complete: bool) -> (String, Option<String>, String) {
+    let pick = |chat: &String, fast: &String| {
+        if complete && !fast.trim().is_empty() { fast.clone() } else { chat.clone() }
+    };
+    match cfg.ai_provider.as_str() {
+        "gemini" => ("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into(),
+            ai_key(cfg), pick(&cfg.gemini_model, &cfg.gemini_complete_model)),
+        "ollama" => {
+            let base = if cfg.ollama_url.trim().is_empty() { "http://localhost:11434" } else { cfg.ollama_url.trim() };
+            let b = base.trim_end_matches('/');
+            let url = if b.ends_with("/v1") || b.ends_with("/chat/completions") {
+                chat_url(b)
+            } else { format!("{b}/v1/chat/completions") };
+            (url, None, pick(&cfg.ollama_model, &cfg.ollama_complete_model))
+        }
+        "huggingface" => ("https://router.huggingface.co/v1/chat/completions".into(),
+            ai_key(cfg), pick(&cfg.hf_model, &cfg.hf_complete_model)),
+        "custom" => (chat_url(&cfg.custom_base_url), ai_key(cfg),
+            pick(&cfg.custom_model, &cfg.custom_complete_model)),
+        _ => ("https://api.groq.com/openai/v1/chat/completions".into(),
+            ai_key(cfg), pick(&cfg.groq_model, &cfg.groq_complete_model)),
+    }
+}
+fn ai_ready(cfg: &Config) -> bool {
+    match cfg.ai_provider.as_str() {
+        "ollama" => true,
+        "custom" => !cfg.custom_base_url.trim().is_empty() && !cfg.custom_model.trim().is_empty(),
+        _ => ai_key(cfg).is_some(),
+    }
+}
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+/// Extract the first `"content":"..."` (or error `"message":"..."`) string.
+fn json_extract(json: &str, field: &str) -> Option<String> {
+    let needle = format!("\"{field}\"");
+    let mut search_from = 0;
+    while let Some(pos) = json[search_from..].find(&needle) {
+        let after = search_from + pos + needle.len();
+        let rest = json[after..].trim_start();
+        if let Some(rest) = rest.strip_prefix(':') {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('"') {
+                let mut out = String::new();
+                let mut chars = rest.chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => return Some(out),
+                        '\\' => match chars.next() {
+                            Some('n') => out.push('\n'), Some('t') => out.push('\t'),
+                            Some('r') => out.push('\r'), Some('"') => out.push('"'),
+                            Some('\\') => out.push('\\'), Some('/') => out.push('/'),
+                            Some('u') => {
+                                let hex: String = chars.by_ref().take(4).collect();
+                                if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                                    out.push(ch);
+                                }
+                            }
+                            Some(other) => out.push(other), None => break,
+                        },
+                        c => out.push(c),
+                    }
+                }
+                return Some(out);
+            }
+        }
+        search_from = after;
+    }
+    None
+}
+/// Blocking chat call via curl. The key goes in a 0600 temp curl config,
+/// never in argv. Returns assistant text or an error message.
+fn ai_chat(cfg: &Config, complete: bool, system: &str,
+           messages: &[(String, String)], max_tokens: u32) -> Result<String, String> {
+    let (url, key, model) = ai_endpoint(cfg, complete);
+    let label = ai_provider_label(cfg);
+    if model.trim().is_empty() {
+        return Err(format!("No {label} model set - Settings -> AI."));
+    }
+    if cfg.ai_provider != "ollama" && cfg.ai_provider != "custom" && key.is_none() {
+        return Err(format!("No {label} key found. Add one in Settings -> AI."));
+    }
+    let mut msgs = format!("{{\"role\":\"system\",\"content\":\"{}\"}}", json_escape(system));
+    for (role, content) in messages {
+        msgs += &format!(",{{\"role\":\"{}\",\"content\":\"{}\"}}", role, json_escape(content));
+    }
+    let body = format!("{{\"model\":\"{}\",\"messages\":[{}],\"max_tokens\":{},\"temperature\":0.3}}",
+        json_escape(&model), msgs, max_tokens);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos()).unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("legend-ai-{stamp}"));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let cfg_file = dir.join("curl.conf");
+    let body_file = dir.join("body.json");
+    let auth = match &key {
+        Some(k) if !k.is_empty() => format!("header = \"Authorization: Bearer {k}\"\n"),
+        _ => String::new(),
+    };
+    let _ = std::fs::write(&cfg_file, format!(
+        "url = \"{url}\"\nrequest = \"POST\"\n{auth}header = \"Content-Type: application/json\"\ndata-binary = \"@{}\"\nsilent\nshow-error\nmax-time = 60\n",
+        body_file.display()));
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt;
+      let _ = std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o600)); }
+    let _ = std::fs::write(&body_file, &body);
+    let result = Command::new("curl").args(["-K", &cfg_file.display().to_string()]).output();
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = result.map_err(|e| format!("curl failed: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    if let Some(content) = json_extract(&text, "content") {
+        if !content.is_empty() { return Ok(content); }
+    }
+    if let Some(msg) = json_extract(&text, "message") {
+        return Err(format!("{label}: {msg}"));
+    }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if err.is_empty() {
+        format!("{label} returned no content (check model/key in Settings -> AI).")
+    } else { format!("{label}: {err}") })
+}
+
 // ---------- editor ----------
 #[derive(PartialEq, Clone, Copy)]
 enum Mode { Edit, Prompt, Settings, Help, Chooser, ConfirmQuit }
 #[derive(PartialEq, Clone, Copy)]
-enum PromptKind { SaveAs, Find, ReplaceFind, ReplaceWith, Goto }
+enum PromptKind { SaveAs, Find, ReplaceFind, ReplaceWith, Goto, AiChat, Setting(&'static str) }
 struct Chooser { dir: PathBuf, entries: Vec<PathBuf>, sel: usize, filter: String, show_hidden: bool }
 impl Chooser {
     fn new(dir: PathBuf) -> Chooser {
@@ -632,6 +885,10 @@ struct Editor {
     scroll_row: usize,
     scroll_x: usize,
     // last frame geometry for mouse
+    ai_chat_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    ai_suggest_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    ai_suggestion: Option<String>,
+    ai_last_edit: Option<std::time::Instant>,
     view_rows: Vec<(usize, usize, usize)>, // (line, char_start, char_end)
     view_top: u16,
     view_left: u16,
@@ -713,7 +970,7 @@ impl Editor {
         }
     }
     fn update(&mut self) {
-        self.output = vec![format!("Checking {REPO} for updates…")];
+        self.output = vec![format!("Checking {REPO} for updates...")];
         self.show_output = true;
         let raw = format!("https://raw.githubusercontent.com/{REPO}/main/VERSION");
         let fetched = Command::new("curl").args(["-fsSL", "--max-time", "20", &raw]).output();
@@ -731,7 +988,7 @@ impl Editor {
             self.set_status("Already up to date");
             return;
         }
-        self.output.push("Downloading and rebuilding… this can take a minute.".into());
+        self.output.push("Downloading and rebuilding... this can take a minute.".into());
         let tmp = std::env::temp_dir().join("legend-type-cli-update");
         let _ = fs::remove_dir_all(&tmp);
         let _ = fs::create_dir_all(&tmp);
@@ -755,7 +1012,7 @@ impl Editor {
                             let _ = fs::set_permissions(&exe, fs::Permissions::from_mode(0o755));
                         }
                         self.output.push(format!("Updated to v{remote}. Quit and reopen Legend Type CLI."));
-                        self.set_status(format!("Updated to v{remote} — reopen to use it"));
+                        self.set_status(format!("Updated to v{remote} - reopen to use it"));
                     }
                     Err(e) => self.output.push(format!("Could not replace binary: {e}")),
                 }
@@ -955,6 +1212,14 @@ impl Editor {
                 self.buf().cy = y + 1;
                 self.buf().dirty = true;
             }
+            "ai_complete" => self.ai_complete_request(),
+            "ai_chat" => {
+                if !self.cfg.ai_enabled {
+                    self.set_status("AI is off - enable it in Settings (F2)");
+                } else {
+                    self.start_prompt(PromptKind::AiChat, String::new());
+                }
+            }
             "delete_line" => {
                 self.buf().push_undo(false);
                 let y = self.buf_ref().cy;
@@ -964,6 +1229,112 @@ impl Editor {
                 self.buf().clamp();
             }
             _ => {}
+        }
+    }
+    fn ai_ask(&mut self, question: String) {
+        if !ai_ready(&self.cfg) {
+            self.set_status(format!("No {} key/model - Settings (F2)",
+                ai_provider_label(&self.cfg)));
+            return;
+        }
+        let b = self.buf_ref();
+        let code: String = b.lines.join("\n").chars().take(8000).collect();
+        let lang = lang_for_path(b.path.as_deref()).name;
+        let cfg = self.cfg.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ai_chat_rx = Some(rx);
+        self.output = vec![format!("Asking {}...", ai_provider_label(&self.cfg))];
+        self.show_output = true;
+        self.output_scroll = 0;
+        std::thread::spawn(move || {
+            let prompt = format!(
+                "{question}\n\nCurrent {lang} file:\n```\n{code}\n```");
+            let r = ai_chat(&cfg, false,
+                "You are the AI inside Legend Type CLI, a terminal editor. Be concise and practical. Use code blocks for code.",
+                &[("user".into(), prompt)], 2048);
+            let _ = tx.send(r);
+        });
+    }
+    fn ai_complete_request(&mut self) {
+        if !self.cfg.ai_enabled {
+            self.set_status("AI is off - enable it in Settings (F2)");
+            return;
+        }
+        if self.ai_suggest_rx.is_some() { return; }
+        if !ai_ready(&self.cfg) {
+            self.set_status(format!("No {} key/model - Settings (F2)",
+                ai_provider_label(&self.cfg)));
+            return;
+        }
+        let b = self.buf_ref();
+        let text = b.lines.join("\n");
+        let chars: Vec<char> = text.chars().collect();
+        // cursor char index in joined text
+        let mut idx = 0usize;
+        for (i, line) in b.lines.iter().enumerate() {
+            if i == b.cy { idx += b.cx; break; }
+            idx += line.chars().count() + 1;
+        }
+        let idx = idx.min(chars.len());
+        let prefix: String = chars[idx.saturating_sub(3000)..idx].iter().collect();
+        let suffix: String = chars[idx..(idx + 1000).min(chars.len())].iter().collect();
+        if prefix.trim().is_empty() { return; }
+        let lang = lang_for_path(b.path.as_deref()).name.to_string();
+        let cfg = self.cfg.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ai_suggest_rx = Some(rx);
+        self.set_status(format!("{} completing...", ai_provider_label(&self.cfg)));
+        std::thread::spawn(move || {
+            let prompt = format!(
+                "Complete the {lang} code at <CURSOR>. Output ONLY the code that goes at the cursor, no explanation, no markdown fences. Keep it short (a few lines max).\n\n{prefix}<CURSOR>{suffix}");
+            let r = ai_chat(&cfg, true,
+                "You are a code autocomplete engine. Output only code.",
+                &[("user".into(), prompt)], 256)
+                .map(|s| s.trim_start_matches("```").trim_end_matches("```").trim_end().to_string());
+            let _ = tx.send(r);
+        });
+    }
+    /// Poll AI threads + debounced autocomplete. Called every loop tick.
+    fn tick_ai(&mut self) {
+        if let Some(rx) = &self.ai_chat_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.ai_chat_rx = None;
+                self.output = match r {
+                    Ok(text) => text.lines().map(|l| l.to_string()).collect(),
+                    Err(e) => vec![e],
+                };
+                self.show_output = true;
+                self.output_scroll = 0;
+                self.set_status("AI reply in output pane (Esc closes)");
+            }
+        }
+        if let Some(rx) = &self.ai_suggest_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.ai_suggest_rx = None;
+                match r {
+                    Ok(text) if !text.trim().is_empty() => {
+                        self.output = std::iter::once(
+                            "AI suggestion (Tab inserts, Esc dismisses):".to_string())
+                            .chain(text.lines().map(|l| l.to_string())).collect();
+                        self.show_output = true;
+                        self.output_scroll = 0;
+                        self.ai_suggestion = Some(text);
+                        self.set_status("AI suggestion ready - Tab inserts");
+                    }
+                    Ok(_) => self.set_status("AI returned no suggestion"),
+                    Err(e) => self.set_status(e),
+                }
+            }
+        }
+        if self.cfg.ai_enabled && self.cfg.ai_autocomplete
+            && self.mode == Mode::Edit && !self.vim_normal
+            && self.ai_suggest_rx.is_none() && self.ai_suggestion.is_none() {
+            if let Some(since) = self.ai_last_edit {
+                if since.elapsed() > std::time::Duration::from_millis(900) {
+                    self.ai_last_edit = None;
+                    self.ai_complete_request();
+                }
+            }
         }
     }
     fn close_active(&mut self) {
@@ -981,7 +1352,8 @@ impl Editor {
 // ---------- settings ----------
 enum SettingItem {
     Theme, Color(&'static str, &'static str), // label, field key
-    TabWidth, OutputHeight, CursorStyle,
+    TabWidth, OutputHeight, CursorStyle, AiProvider,
+    Text(&'static str, &'static str, bool), // label, field key, secret
     Toggle(&'static str, &'static str), // label, field key
     Binding(&'static str, &'static str), // action, label
     ResetBindings,
@@ -1011,6 +1383,25 @@ fn setting_items() -> Vec<SettingItem> {
         SettingItem::Toggle("Show shortcut footer", "show_footer"),
         SettingItem::Toggle("Vim keys (Esc = normal mode)", "vim_keys"),
         SettingItem::Toggle("Mouse support", "mouse"),
+        SettingItem::Toggle("AI enabled (optional)", "ai_enabled"),
+        SettingItem::Toggle("AI autocomplete as I type", "ai_autocomplete"),
+        SettingItem::AiProvider,
+        SettingItem::Text("Groq API key (blank = auto)", "groq_key", true),
+        SettingItem::Text("Groq chat model", "groq_model", false),
+        SettingItem::Text("Groq autocomplete model", "groq_complete_model", false),
+        SettingItem::Text("Gemini API key (blank = auto)", "gemini_key", true),
+        SettingItem::Text("Gemini chat model", "gemini_model", false),
+        SettingItem::Text("Gemini autocomplete model", "gemini_complete_model", false),
+        SettingItem::Text("Ollama URL (local)", "ollama_url", false),
+        SettingItem::Text("Ollama chat model", "ollama_model", false),
+        SettingItem::Text("Ollama autocomplete model", "ollama_complete_model", false),
+        SettingItem::Text("Custom base URL (OpenAI-compatible)", "custom_base_url", false),
+        SettingItem::Text("Custom API key", "custom_key", true),
+        SettingItem::Text("Custom chat model", "custom_model", false),
+        SettingItem::Text("Custom autocomplete model", "custom_complete_model", false),
+        SettingItem::Text("Hugging Face token (blank = auto)", "hf_token", true),
+        SettingItem::Text("HF chat model", "hf_model", false),
+        SettingItem::Text("HF autocomplete model", "hf_complete_model", false),
     ];
     for (a, label, _) in ACTIONS {
         v.push(SettingItem::Binding(a, label));
@@ -1038,7 +1429,49 @@ impl Editor {
             "current_line" => &mut self.cfg.current_line,
             "show_footer" => &mut self.cfg.show_footer,
             "vim_keys" => &mut self.cfg.vim_keys,
+            "ai_enabled" => &mut self.cfg.ai_enabled,
+            "ai_autocomplete" => &mut self.cfg.ai_autocomplete,
             _ => &mut self.cfg.mouse,
+        }
+    }
+    fn text_field(&mut self, key: &str) -> &mut String {
+        match key {
+            "groq_key" => &mut self.cfg.groq_key,
+            "groq_model" => &mut self.cfg.groq_model,
+            "groq_complete_model" => &mut self.cfg.groq_complete_model,
+            "gemini_key" => &mut self.cfg.gemini_key,
+            "gemini_model" => &mut self.cfg.gemini_model,
+            "gemini_complete_model" => &mut self.cfg.gemini_complete_model,
+            "ollama_url" => &mut self.cfg.ollama_url,
+            "ollama_model" => &mut self.cfg.ollama_model,
+            "ollama_complete_model" => &mut self.cfg.ollama_complete_model,
+            "custom_base_url" => &mut self.cfg.custom_base_url,
+            "custom_key" => &mut self.cfg.custom_key,
+            "custom_model" => &mut self.cfg.custom_model,
+            "custom_complete_model" => &mut self.cfg.custom_complete_model,
+            "hf_token" => &mut self.cfg.hf_token,
+            "hf_model" => &mut self.cfg.hf_model,
+            _ => &mut self.cfg.hf_complete_model,
+        }
+    }
+    fn text_field_ref(&self, key: &str) -> &str {
+        match key {
+            "groq_key" => &self.cfg.groq_key,
+            "groq_model" => &self.cfg.groq_model,
+            "groq_complete_model" => &self.cfg.groq_complete_model,
+            "gemini_key" => &self.cfg.gemini_key,
+            "gemini_model" => &self.cfg.gemini_model,
+            "gemini_complete_model" => &self.cfg.gemini_complete_model,
+            "ollama_url" => &self.cfg.ollama_url,
+            "ollama_model" => &self.cfg.ollama_model,
+            "ollama_complete_model" => &self.cfg.ollama_complete_model,
+            "custom_base_url" => &self.cfg.custom_base_url,
+            "custom_key" => &self.cfg.custom_key,
+            "custom_model" => &self.cfg.custom_model,
+            "custom_complete_model" => &self.cfg.custom_complete_model,
+            "hf_token" => &self.cfg.hf_token,
+            "hf_model" => &self.cfg.hf_model,
+            _ => &self.cfg.hf_complete_model,
         }
     }
     fn setting_label_value(&self, item: &SettingItem) -> (String, String) {
@@ -1063,9 +1496,20 @@ impl Editor {
                     "indent_spaces" => self.cfg.indent_spaces, "auto_indent" => self.cfg.auto_indent,
                     "auto_close" => self.cfg.auto_close, "current_line" => self.cfg.current_line,
                     "show_footer" => self.cfg.show_footer, "vim_keys" => self.cfg.vim_keys,
+                    "ai_enabled" => self.cfg.ai_enabled,
+                    "ai_autocomplete" => self.cfg.ai_autocomplete,
                     _ => self.cfg.mouse,
                 };
                 (label.to_string(), if v { "on".into() } else { "off".into() })
+            }
+            SettingItem::AiProvider => {
+                ("AI provider".into(), ai_provider_label(&self.cfg).to_string())
+            }
+            SettingItem::Text(label, key, secret) => {
+                let v = self.text_field_ref(key);
+                (label.to_string(), if *secret {
+                    if v.is_empty() { "(blank = auto)".into() } else { "(set)".into() }
+                } else { v.to_string() })
             }
             SettingItem::Binding(action, label) => {
                 (format!("Key: {label}"), self.cfg.binding(action))
@@ -1097,6 +1541,21 @@ impl Editor {
                 let i = styles.iter().position(|s| *s == self.cfg.cursor_style).unwrap_or(0) as i32;
                 self.cfg.cursor_style = styles[((((i + dir) % 3) + 3) % 3) as usize].to_string();
                 apply_cursor_style(&self.cfg.cursor_style);
+            }
+            SettingItem::AiProvider => {
+                let i = AI_PROVIDERS.iter()
+                    .position(|(id, _)| *id == self.cfg.ai_provider).unwrap_or(0) as i32;
+                let n = AI_PROVIDERS.len() as i32;
+                self.cfg.ai_provider =
+                    AI_PROVIDERS[((((i + dir) % n) + n) % n) as usize].0.to_string();
+            }
+            SettingItem::Text(_, key, secret) => {
+                // Enter/Left/Right all open the editor prompt; secrets start
+                // blank so the stored value is never shown.
+                let initial = if *secret { String::new() }
+                    else { self.text_field_ref(key).to_string() };
+                self.start_prompt(PromptKind::Setting(key), initial);
+                return; // prompt handler saves
             }
             SettingItem::Toggle(_, key) => {
                 let v = *self.toggle_field(key);
@@ -1274,7 +1733,9 @@ impl Editor {
     fn key_prompt(&mut self, ev: KeyEvent) {
         match ev.code {
             KeyCode::Esc => {
-                self.mode = Mode::Edit;
+                self.mode = if matches!(self.prompt_kind, PromptKind::Setting(_)) {
+                    Mode::Settings
+                } else { Mode::Edit };
                 self.pending_run = false;
                 self.set_status("Cancelled");
             }
@@ -1308,6 +1769,25 @@ impl Editor {
                             b.cx = 0;
                             b.anchor = None;
                         }
+                    }
+                    PromptKind::AiChat => {
+                        if !input.trim().is_empty() { self.ai_ask(input.trim().to_string()); }
+                    }
+                    PromptKind::Setting(key) => {
+                        // blank secret = keep existing; "clear" wipes it
+                        let secret = matches!(key,
+                            "groq_key" | "gemini_key" | "custom_key" | "hf_token");
+                        if secret && input.trim().is_empty() {
+                            self.set_status("Kept existing key (type clear to wipe)");
+                        } else if secret && input.trim() == "clear" {
+                            *self.text_field(key) = String::new();
+                            self.set_status("Key cleared");
+                        } else {
+                            *self.text_field(key) = input.trim().to_string();
+                            self.set_status("Setting saved");
+                        }
+                        self.cfg.save();
+                        self.mode = Mode::Settings;
                     }
                 }
             }
@@ -1404,7 +1884,11 @@ impl Editor {
         let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
         match ev.code {
             KeyCode::Esc => {
-                if self.cfg.vim_keys {
+                if self.ai_suggestion.is_some() {
+                    self.ai_suggestion = None;
+                    self.show_output = false;
+                    self.set_status("AI suggestion dismissed");
+                } else if self.cfg.vim_keys {
                     self.vim_normal = true;
                     self.set_status("-- NORMAL -- (i to insert)");
                 } else if self.buf_ref().anchor.is_some() {
@@ -1472,9 +1956,15 @@ impl Editor {
                     self.buf().cx = indent.chars().count();
                 }
                 self.buf().dirty = true;
+                self.ai_suggestion = None;
+                self.ai_last_edit = Some(std::time::Instant::now());
             }
             KeyCode::Tab => {
-                if self.buf_ref().sel_range().is_some() {
+                if let Some(sug) = self.ai_suggestion.take() {
+                    self.buf().insert_text(&sug, false);
+                    self.show_output = false;
+                    self.set_status("AI completion inserted");
+                } else if self.buf_ref().sel_range().is_some() {
                     self.indent_selection(!shift);
                 } else if shift {
                     self.indent_selection(false);
@@ -1548,6 +2038,8 @@ impl Editor {
                     }
                 }
                 self.buf().insert_text(&c.to_string(), true);
+                self.ai_suggestion = None;
+                self.ai_last_edit = Some(std::time::Instant::now());
                 if self.cfg.auto_close {
                     if let Some(cl) = close {
                         let cx = self.buf_ref().cx;
@@ -1750,7 +2242,7 @@ impl Editor {
 
         if self.show_output && self.mode == Mode::Edit {
             let oy = editor_top + editor_h;
-            self.bar(out, oy, w, " ── output (Esc closes, Alt+↑/↓ scrolls) ", parse_color(&self.cfg.accent), parse_color(&self.cfg.status_bg))?;
+            self.bar(out, oy, w, " -- output (Esc closes, Alt+Up/Down scrolls) ", parse_color(&self.cfg.accent), parse_color(&self.cfg.status_bg))?;
             let max_scroll = self.output.len().saturating_sub(output_h.saturating_sub(1));
             if self.output_scroll > max_scroll { self.output_scroll = max_scroll; }
             for i in 0..output_h.saturating_sub(1) {
@@ -1772,7 +2264,7 @@ impl Editor {
         let status = format!(
             "{mode_tag} {}  Ln {}, Col {}  {}  {}",
             path, b.cy + 1, b.cx + 1, lang.name,
-            if self.status.is_empty() { String::new() } else { format!("· {}", self.status) }
+            if self.status.is_empty() { String::new() } else { format!("| {}", self.status) }
         );
         self.bar(out, status_y, w, &status, fg, parse_color(&self.cfg.status_bg))?;
 
@@ -1789,19 +2281,21 @@ impl Editor {
         // prompt / confirm overlay on status line
         let mut cursor_pos: Option<(u16, u16)> = None;
         if self.mode == Mode::Prompt {
-            let label = match self.prompt_kind {
-                PromptKind::SaveAs => "Save as: ",
-                PromptKind::Find => "Find: ",
-                PromptKind::ReplaceFind => "Replace: ",
-                PromptKind::ReplaceWith => "With: ",
-                PromptKind::Goto => "Go to line: ",
+            let label: String = match self.prompt_kind {
+                PromptKind::SaveAs => "Save as: ".into(),
+                PromptKind::Find => "Find: ".into(),
+                PromptKind::ReplaceFind => "Replace: ".into(),
+                PromptKind::ReplaceWith => "With: ".into(),
+                PromptKind::Goto => "Go to line: ".into(),
+                PromptKind::AiChat => "Ask AI: ".into(),
+                PromptKind::Setting(key) => format!("{key}: "),
             };
             let text = format!(" {label}{}", self.prompt);
             self.bar(out, status_y, w, &text, parse_color(&self.cfg.accent), parse_color(&self.cfg.status_bg))?;
             cursor_pos = Some(((1 + label.chars().count() + self.prompt_cursor) as u16, status_y as u16));
         } else if self.mode == Mode::ConfirmQuit {
             let names: Vec<String> = self.buffers.iter().filter(|b| b.dirty).map(|b| b.title()).collect();
-            let text = format!(" Unsaved changes in {} — [S]ave  [D]iscard  [Esc] cancel", names.join(", "));
+            let text = format!(" Unsaved changes in {} - [S]ave  [D]iscard  [Esc] cancel", names.join(", "));
             self.bar(out, status_y, w, &text, parse_color(&self.cfg.keyword), parse_color(&self.cfg.status_bg))?;
         } else if self.mode == Mode::Edit {
             cursor_pos = self.cursor_screen_pos(w, editor_top, editor_h);
@@ -1961,7 +2455,7 @@ impl Editor {
         let items = setting_items();
         let bg = parse_color(&self.cfg.bg);
         let fg = parse_color(&self.cfg.fg);
-        self.text_at(out, 2, top, "Settings — ↑/↓ move · ←/→ change · Enter rebind/toggle · Esc back (saved automatically)",
+        self.text_at(out, 2, top, "Settings - Up/Down move | Left/Right change | Enter rebind/toggle | Esc back (saved automatically)",
             parse_color(&self.cfg.accent), bg)?;
         let list_h = height.saturating_sub(2);
         if self.settings_sel < self.settings_scroll { self.settings_scroll = self.settings_sel; }
@@ -1974,19 +2468,19 @@ impl Editor {
             let (label, mut value) = self.setting_label_value(item);
             if let SettingItem::Binding(action, _) = item {
                 if self.capturing.as_deref() == Some(action) {
-                    value = "press keys… (Esc cancels)".into();
+                    value = "press keys... (Esc cancels)".into();
                 }
             }
             let selected = idx == self.settings_sel;
             let row_bg = if selected { parse_color(&self.cfg.selection) } else { bg };
-            let marker = if selected { "▶" } else { " " };
+            let marker = if selected { ">" } else { " " };
             let line = format!(" {marker} {:<38} {}", label, value);
             let mut t = truncate(&line, w);
             while t.chars().count() < w { t.push(' '); }
             // colour swatch for colour rows
             self.text_at(out, 0, top + 1 + i, &t, if selected { parse_color(&self.cfg.accent) } else { fg }, row_bg)?;
             if let SettingItem::Color(_, _) = item {
-                self.text_at(out, 52.min(w.saturating_sub(3)), top + 1 + i, "██", parse_color(&value), row_bg)?;
+                self.text_at(out, 52.min(w.saturating_sub(3)), top + 1 + i, "##", parse_color(&value), row_bg)?;
             }
         }
         Ok(())
@@ -1995,10 +2489,10 @@ impl Editor {
         let bg = parse_color(&self.cfg.bg);
         let fg = parse_color(&self.cfg.fg);
         let mut lines: Vec<String> = vec![
-            format!("Legend Type CLI v{VERSION} — zero AI, everything configurable"),
+            format!("Legend Type CLI v{VERSION} - optional AI (off by default), everything configurable"),
             String::new(),
-            "Arrows move · Shift+arrows select · Ctrl+arrows word jump · Home/End · PgUp/PgDn".into(),
-            "Tab indent · Shift+Tab outdent · Esc clear selection / close output".into(),
+            "Arrows move | Shift+arrows select | Ctrl+arrows word jump | Home/End | PgUp/PgDn".into(),
+            "Tab indent | Shift+Tab outdent | Esc clear selection / close output".into(),
             "F5 also runs. Mouse: click to place cursor, wheel scrolls.".into(),
             format!("Word wrap is {} (toggle in Settings, {})", if self.cfg.wrap { "ON" } else { "OFF" }, self.cfg.binding("settings")),
             String::new(),
@@ -2019,7 +2513,7 @@ impl Editor {
         let bg = parse_color(&self.cfg.bg);
         let fg = parse_color(&self.cfg.fg);
         let Some(ch) = &self.chooser else { return Ok(()) };
-        self.text_at(out, 2, top, &truncate(&format!("Open — {}  (type to filter, Enter open, Backspace up, Ctrl+. hidden, ~ home, Esc cancel)", ch.dir.display()), w.saturating_sub(3)),
+        self.text_at(out, 2, top, &truncate(&format!("Open - {}  (type to filter, Enter open, Backspace up, Ctrl+. hidden, ~ home, Esc cancel)", ch.dir.display()), w.saturating_sub(3)),
             parse_color(&self.cfg.accent), bg)?;
         if !ch.filter.is_empty() {
             self.text_at(out, 2, top + 1, &format!("filter: {}", ch.filter), fg, bg)?;
@@ -2034,15 +2528,15 @@ impl Editor {
             let is_dir = p.is_dir();
             let selected = idx == ch.sel;
             let row_bg = if selected { parse_color(&self.cfg.selection) } else { bg };
-            let icon = if is_dir { "📁" } else { "  " };
-            let line = format!(" {} {} {}{}", if selected { "▶" } else { " " }, icon, name, if is_dir { "/" } else { "" });
+            let icon = if is_dir { "/ " } else { "  " };
+            let line = format!(" {} {} {}{}", if selected { ">" } else { " " }, icon, name, if is_dir { "/" } else { "" });
             let mut t = truncate(&line, w);
             while t.chars().count() < w { t.push(' '); }
             let color = if is_dir { parse_color(&self.cfg.accent) } else { fg };
             self.text_at(out, 0, list_top + i, &t, color, row_bg)?;
         }
         if ch.entries.is_empty() {
-            self.text_at(out, 2, list_top, "(empty — type a name and press Enter to create it)", fg, bg)?;
+            self.text_at(out, 2, list_top, "(empty - type a name and press Enter to create it)", fg, bg)?;
         }
         Ok(())
     }
@@ -2055,9 +2549,10 @@ fn truncate(s: &str, max: usize) -> String {
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Legend Type CLI v{VERSION} — nano/vim-like terminal editor, zero AI, everything configurable");
+        println!("Legend Type CLI v{VERSION} - nano/vim-like terminal editor, optional AI (off by default), everything configurable");
         println!("Usage: legend-type-cli [file ...]");
-        println!("Keys: Ctrl+S save · Ctrl+O open · Ctrl+R/F5 run · Ctrl+Q quit · F2 settings · Ctrl+U update · F1 help");
+        println!("Keys: Ctrl+S save | Ctrl+O open | Ctrl+R/F5 run | Ctrl+Q quit | F2 settings | Ctrl+U update | F1 help");
+        println!("AI (off by default, enable in Settings): Alt+A complete | Alt+C chat - Groq/Gemini/Ollama/HF/custom");
         println!("Config: {}", Config::path().display());
         return Ok(());
     }
@@ -2073,7 +2568,7 @@ fn main() -> io::Result<()> {
     if buffers.is_empty() { buffers.push(Buffer::new(None)); }
     let mut ed = Editor {
         cfg, buffers, active: 0, mode: Mode::Edit,
-        status: format!("Legend Type CLI v{VERSION} — {} help, {} settings",
+        status: format!("Legend Type CLI v{VERSION} - {} help, {} settings",
             Config::load().binding("help"), Config::load().binding("settings")),
         clipboard: String::new(), output: Vec::new(), show_output: false, output_scroll: 0,
         prompt_kind: PromptKind::Find, prompt: String::new(), prompt_cursor: 0,
@@ -2081,7 +2576,8 @@ fn main() -> io::Result<()> {
         settings_sel: 0, settings_scroll: 0, capturing: None,
         pending_run: false, pending_quit: false, vim_normal: false, vim_pending: None,
         scroll_row: 0, scroll_x: 0, view_rows: Vec::new(), view_top: 1, view_left: 0,
-        gutter: 1, quit: false,
+        gutter: 1, quit: false, ai_chat_rx: None, ai_suggest_rx: None,
+        ai_suggestion: None, ai_last_edit: None,
     };
     if ed.cfg.vim_keys { ed.vim_normal = true; }
 
@@ -2093,8 +2589,10 @@ fn main() -> io::Result<()> {
 
     let result = (|| -> io::Result<()> {
         loop {
+            ed.tick_ai();
             ed.draw(&mut out)?;
             if ed.quit { break; }
+            if !event::poll(std::time::Duration::from_millis(100))? { continue; }
             match event::read()? {
                 Event::Key(ev) => ed.handle_key(ev),
                 Event::Paste(text) => {
@@ -2124,6 +2622,13 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ui_source_is_ascii_no_tofu_glyphs() {
+        // UI icons/labels must stay ASCII: the default egui/terminal fonts
+        // lack many symbol glyphs, which showed up as tofu boxes.
+        assert!(include_str!("main.rs").is_ascii(),
+            "non-ASCII glyph in source may render as a tofu box");
+    }
     fn ev(code: KeyCode, mods: KeyModifiers) -> KeyEvent { KeyEvent::new(code, mods) }
     #[test]
     fn key_specs() {
@@ -2148,6 +2653,31 @@ mod tests {
         assert_eq!(c.binding("open"), "ctrl+o");
         assert_eq!(c.binding("update"), "ctrl+u");
         assert!(!c.wrap); // word wrap off by default, toggle in settings
+        assert!(!c.ai_enabled); // AI off by default
+        assert!(!c.ai_autocomplete);
+    }
+    #[test]
+    fn ai_provider_endpoints() {
+        let mut c = Config::default();
+        assert_eq!(ai_provider_label(&c), "Groq");
+        let (url, _, model) = ai_endpoint(&c, false);
+        assert_eq!(url, "https://api.groq.com/openai/v1/chat/completions");
+        assert_eq!(model, "openai/gpt-oss-120b");
+        assert_eq!(ai_endpoint(&c, true).2, "openai/gpt-oss-20b");
+        c.ai_provider = "gemini".into();
+        assert!(ai_endpoint(&c, false).0.contains("generativelanguage.googleapis.com"));
+        c.ai_provider = "ollama".into();
+        let (url, key, _) = ai_endpoint(&c, false);
+        assert_eq!(url, "http://localhost:11434/v1/chat/completions");
+        assert!(key.is_none());
+        assert!(ai_ready(&c));
+        c.ai_provider = "huggingface".into();
+        assert_eq!(ai_endpoint(&c, false).0, "https://router.huggingface.co/v1/chat/completions");
+        c.ai_provider = "custom".into();
+        c.custom_base_url = "https://openrouter.ai/api/v1/".into();
+        c.custom_model = "some/model".into();
+        assert_eq!(ai_endpoint(&c, false).0, "https://openrouter.ai/api/v1/chat/completions");
+        assert!(ai_ready(&c));
     }
     #[test]
     fn languages_and_highlight() {
@@ -2171,7 +2701,7 @@ mod tests {
     }
     #[test]
     fn versions_and_base64() {
-        assert!(version_tuple("1.0.1") > version_tuple("1.0.0"));
+        assert!(version_tuple("2.0.0") > version_tuple("1.9.9"));
         assert_eq!(base64(b"hi"), "aGk=");
         assert_eq!(base64(b"hello"), "aGVsbG8=");
     }
