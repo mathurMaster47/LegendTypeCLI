@@ -1,0 +1,14 @@
+[package]
+name="legend-type-cli"
+version="1.0.0"
+edition="2021"
+description="Legend Type CLI - terminal editor, zero AI, everything configurable"
+
+[dependencies]
+crossterm="0.28"
+
+[profile.release]
+opt-level=3
+lto=true
+codegen-units=1
+strip=true
