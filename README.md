@@ -43,3 +43,9 @@ the binary. Bump VERSION + VERSION constant in src/main.rs every release.
 
 ## Build
 cargo build --release   # binary: target/release/legend-type-cli
+
+Big files: like Copilot, the whole file is never sent. Autocomplete sends
+~100 lines before and 20 after the cursor; Alt+C chat sends a cached
+outline (definitions with line numbers) plus the sections most relevant
+to your question and cursor. Requests are trimmed to a per-provider
+input-token cap (Groq tightest), oldest history first.

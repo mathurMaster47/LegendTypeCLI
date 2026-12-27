@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const VERSION: &str = "1.1.0";
+const VERSION: &str = "1.2.0";
 const REPO: &str = "mathurMaster47/LegendTypeCLI";
 
 // ---------- colours ----------
@@ -780,6 +780,249 @@ fn json_extract(json: &str, field: &str) -> Option<String> {
     }
     None
 }
+
+// ---------- big-file AI context ----------
+// Like Copilot, never send a whole big file: autocomplete sends a window
+// around the cursor, chat/explain sends a cached outline (definitions with
+// line numbers) plus the most relevant chunks, and every request is trimmed
+// to a per-provider input-token cap, oldest history first.
+fn estimate_tokens(s: &str) -> usize { (s.chars().count() + 3) / 4 }
+/// Conservative input-token budget per provider (free tiers have low
+/// tokens-per-minute limits, e.g. Groq; Ollama local context is small).
+fn ai_input_token_cap(cfg: &Config, complete: bool) -> usize {
+    match (cfg.ai_provider.as_str(), complete) {
+        ("gemini", false) => 60_000, ("gemini", true) => 12_000,
+        ("ollama", false) => 3_000, ("ollama", true) => 2_000,
+        ("huggingface", false) => 8_000, ("huggingface", true) => 3_000,
+        ("custom", false) => 16_000, ("custom", true) => 4_000,
+        (_, false) => 5_000, (_, true) => 2_500, // Groq (default)
+    }
+}
+fn truncate_middle(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars { return s.to_string(); }
+    if max_chars < 40 { return chars[..max_chars].iter().collect(); }
+    let marker = "\n... [trimmed to fit AI token cap] ...\n";
+    let keep = max_chars - marker.chars().count();
+    let head = keep * 2 / 3;
+    let tail = keep - head;
+    let mut out: String = chars[..head].iter().collect();
+    out += marker;
+    out += &chars[chars.len() - tail..].iter().collect::<String>();
+    out
+}
+/// Drop oldest messages first until system+messages fit the cap; if the
+/// newest message alone is still too big, trim its middle.
+fn trim_messages_to_cap(system: &str, messages: &[(String, String)],
+                        cap_tokens: usize) -> Vec<(String, String)> {
+    let budget = cap_tokens.saturating_mul(4)
+        .saturating_sub(system.chars().count() + 64).max(256);
+    let mut out: Vec<(String, String)> = messages.to_vec();
+    let total = |v: &[(String, String)]| v.iter().map(|(_, c)| c.chars().count()).sum::<usize>();
+    while out.len() > 1 && total(&out) > budget { out.remove(0); }
+    if let Some(last) = out.last_mut() {
+        if last.1.chars().count() > budget {
+            last.1 = truncate_middle(&last.1, budget);
+        }
+    }
+    out
+}
+/// Autocomplete context: ~100 lines before the cursor, 20 after, with
+/// <CURSOR> at the exact spot, fitted to the token cap (oldest lines go
+/// first, then farthest suffix lines, then a char window for huge lines).
+fn cursor_context(text: &str, cursor_char: usize, cap_tokens: usize) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut remaining = cursor_char;
+    let mut cur_line = lines.len() - 1;
+    let mut cur_col = lines[cur_line].chars().count();
+    for (i, line) in lines.iter().enumerate() {
+        let n = line.chars().count();
+        if remaining <= n { cur_line = i; cur_col = remaining; break; }
+        remaining -= n + 1;
+    }
+    let mut start = cur_line.saturating_sub(100);
+    let mut end = (cur_line + 21).min(lines.len());
+    let render = |start: usize, end: usize| -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for i in start..end {
+            if i == cur_line {
+                let chars: Vec<char> = lines[i].chars().collect();
+                let col = cur_col.min(chars.len());
+                let before: String = chars[col.saturating_sub(4000)..col].iter().collect();
+                let after: String = chars[col..(col + 2000).min(chars.len())].iter().collect();
+                parts.push(format!("{before}<CURSOR>{after}"));
+            } else {
+                parts.push(truncate_middle(lines[i], 500));
+            }
+        }
+        parts.join("\n")
+    };
+    let mut out = render(start, end);
+    while estimate_tokens(&out) > cap_tokens && start < cur_line {
+        start += 1; out = render(start, end);
+    }
+    while estimate_tokens(&out) > cap_tokens && end > cur_line + 1 {
+        end -= 1; out = render(start, end);
+    }
+    if estimate_tokens(&out) > cap_tokens {
+        // One huge line (minified code): keep a char window around the cursor.
+        let budget = cap_tokens.saturating_mul(4).max(256);
+        if let Some(pos) = out.find("<CURSOR>") {
+            let chars: Vec<char> = out.chars().collect();
+            let marker = out[..pos].chars().count();
+            let lo = marker.saturating_sub(budget * 3 / 4);
+            let hi = (lo + budget).min(chars.len());
+            out = chars[lo..hi].iter().collect();
+        } else {
+            out = truncate_middle(&out, budget);
+        }
+    }
+    out
+}
+#[derive(Clone)]
+struct AiFileIndex {
+    hash: u64, line_count: usize,
+    outline: Vec<String>, chunks: Vec<(usize, usize)>, // line ranges, end exclusive
+}
+#[derive(Default)]
+struct AiIndexCache { map: HashMap<String, AiFileIndex>, builds: usize }
+fn ai_text_hash(text: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+fn is_outline_line(trimmed: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "fn ", "pub fn ", "pub async fn ", "async fn ", "def ", "async def ",
+        "class ", "pub struct ", "struct ", "pub enum ", "enum ", "trait ",
+        "pub trait ", "impl ", "interface ", "function ", "export function ",
+        "export class ", "export const ", "const ", "static ", "type ",
+        "pub type ", "pub const ", "pub static ", "mod ", "pub mod ",
+        "func ", "public ", "private ", "protected ", "# ", "## ", "### ",
+    ];
+    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+        || (trimmed.contains('(') && trimmed.ends_with('{')
+            && !trimmed.starts_with("if ") && !trimmed.starts_with("for ")
+            && !trimmed.starts_with("while ") && trimmed.len() < 120)
+}
+fn build_ai_file_index(text: &str) -> AiFileIndex {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut outline = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if !t.is_empty() && is_outline_line(t) {
+            outline.push(format!("{}: {}", i + 1, truncate_middle(t, 160)));
+        }
+    }
+    if outline.len() > 300 {
+        let tail: Vec<String> = outline.split_off(outline.len() - 150);
+        outline.truncate(150);
+        outline.push("... [outline trimmed] ...".into());
+        outline.extend(tail);
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut chars = 0usize;
+    for i in 0..lines.len() {
+        chars += lines[i].chars().count() + 1;
+        if (i + 1 - start >= 80 || chars >= 6000) && i + 1 < lines.len() {
+            chunks.push((start, i + 1));
+            start = i + 1; chars = 0;
+        }
+    }
+    if start < lines.len() || chunks.is_empty() { chunks.push((start, lines.len())); }
+    AiFileIndex { hash: ai_text_hash(text), line_count: lines.len(), outline, chunks }
+}
+/// Cached per file: repeated asks reuse the outline/chunk index until the
+/// text actually changes (hash check), so big files stay fast.
+fn cached_ai_file_index(cache: &mut AiIndexCache, key: &str, text: &str) -> AiFileIndex {
+    let hash = ai_text_hash(text);
+    if cache.map.get(key).map(|ix| ix.hash) != Some(hash) {
+        cache.builds += 1;
+        cache.map.insert(key.to_string(), build_ai_file_index(text));
+    }
+    cache.map.get(key).unwrap().clone()
+}
+fn ai_query_keywords(query: &str) -> Vec<String> {
+    const STOP: &[&str] = &["the", "this", "that", "file", "code", "explain",
+        "briefly", "find", "bugs", "improvements", "show", "corrected",
+        "what", "does", "how", "why", "with", "from", "into", "please"];
+    let mut out: Vec<String> = Vec::new();
+    for w in query.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if w.len() >= 3 && !STOP.contains(&w) && !out.iter().any(|x| x == w) {
+            out.push(w.to_string());
+        }
+    }
+    out.truncate(24);
+    out
+}
+/// Chat/explain context. Small files go whole; big files send the outline
+/// plus the chunks most relevant to the question and the cursor, fitted to
+/// the provider cap. The rest of the file is chunked in the cached index,
+/// not sent.
+fn ai_file_context(cache: &mut AiIndexCache, key: &str, text: &str, lang: &str,
+                   query: &str, cursor_line: Option<usize>,
+                   cap_tokens: usize) -> String {
+    let budget_chars = cap_tokens.saturating_mul(4);
+    if text.chars().count() <= budget_chars / 2 {
+        return format!("```{lang}\n{text}\n```");
+    }
+    let index = cached_ai_file_index(cache, key, text);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let keywords = ai_query_keywords(query);
+    let mut scored: Vec<(i64, usize)> = index.chunks.iter().enumerate().map(|(ci, &(s, e))| {
+        let chunk = lines[s..e].join("\n").to_lowercase();
+        let mut score: i64 = keywords.iter()
+            .map(|k| chunk.matches(k.as_str()).count().min(8) as i64 * 10).sum();
+        if ci == 0 { score += 5; } // imports / top of file
+        if let Some(cur) = cursor_line {
+            if cur >= s && cur < e { score += 100; }
+            else {
+                let dist = if cur < s { s - cur } else { cur - e };
+                if dist < 200 { score += 20; }
+            }
+        }
+        (score, ci)
+    }).collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    // Outline gets at most a quarter of the budget.
+    let mut outline = String::new();
+    for entry in &index.outline {
+        if outline.chars().count() + entry.chars().count() + 1 > budget_chars / 4 { break; }
+        outline += entry; outline += "\n";
+    }
+    let header = format!(
+        "Large {lang} file: {} lines, {} chunks. Only the outline and the most relevant sections are included; line numbers are shown. Do not assume the omitted sections are empty.\n\nOutline:\n{}\nRelevant sections:\n",
+        index.line_count, index.chunks.len(),
+        if outline.is_empty() { "(no definitions found)\n".to_string() } else { outline });
+    let mut selected: Vec<usize> = Vec::new();
+    let mut used = header.chars().count();
+    for &(_, ci) in &scored {
+        let (s, e) = index.chunks[ci];
+        let size: usize = lines[s..e].iter().map(|l| l.chars().count() + 24).sum();
+        if used + size <= budget_chars || selected.is_empty() {
+            selected.push(ci); used += size;
+        }
+    }
+    selected.sort_unstable();
+    let mut out = header;
+    for &ci in &selected {
+        let (s, e) = index.chunks[ci];
+        out += &format!("\n--- lines {}-{} ---\n", s + 1, e);
+        for i in s..e { out += &format!("{}: {}\n", i + 1, truncate_middle(lines[i], 500)); }
+    }
+    if selected.len() < index.chunks.len() {
+        out += &format!("\n[{} of {} sections omitted to fit the AI token cap]\n",
+            index.chunks.len() - selected.len(), index.chunks.len());
+    }
+    if estimate_tokens(&out) > cap_tokens {
+        out = truncate_middle(&out, budget_chars);
+    }
+    out
+}
+
 /// Blocking chat call via curl. The key goes in a 0600 temp curl config,
 /// never in argv. Returns assistant text or an error message.
 fn ai_chat(cfg: &Config, complete: bool, system: &str,
@@ -792,8 +1035,10 @@ fn ai_chat(cfg: &Config, complete: bool, system: &str,
     if cfg.ai_provider != "ollama" && cfg.ai_provider != "custom" && key.is_none() {
         return Err(format!("No {label} key found. Add one in Settings -> AI."));
     }
+    let trimmed = trim_messages_to_cap(system, messages,
+        ai_input_token_cap(cfg, complete));
     let mut msgs = format!("{{\"role\":\"system\",\"content\":\"{}\"}}", json_escape(system));
-    for (role, content) in messages {
+    for (role, content) in &trimmed {
         msgs += &format!(",{{\"role\":\"{}\",\"content\":\"{}\"}}", role, json_escape(content));
     }
     let body = format!("{{\"model\":\"{}\",\"messages\":[{}],\"max_tokens\":{},\"temperature\":0.3}}",
@@ -889,6 +1134,7 @@ struct Editor {
     ai_suggest_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     ai_suggestion: Option<String>,
     ai_last_edit: Option<std::time::Instant>,
+    ai_index_cache: AiIndexCache,
     view_rows: Vec<(usize, usize, usize)>, // (line, char_start, char_end)
     view_top: u16,
     view_left: u16,
@@ -1237,9 +1483,15 @@ impl Editor {
                 ai_provider_label(&self.cfg)));
             return;
         }
-        let b = self.buf_ref();
-        let code: String = b.lines.join("\n").chars().take(8000).collect();
-        let lang = lang_for_path(b.path.as_deref()).name;
+        let (text, lang, key, cursor_line) = {
+            let b = self.buf_ref();
+            (b.lines.join("\n"), lang_for_path(b.path.as_deref()).name,
+             b.path.as_ref().map(|p| p.display().to_string())
+                .unwrap_or_else(|| "untitled".into()), b.cy)
+        };
+        let cap = ai_input_token_cap(&self.cfg, false);
+        let code = ai_file_context(&mut self.ai_index_cache, &key, &text,
+            lang, &question, Some(cursor_line), cap);
         let cfg = self.cfg.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.ai_chat_rx = Some(rx);
@@ -1248,7 +1500,7 @@ impl Editor {
         self.output_scroll = 0;
         std::thread::spawn(move || {
             let prompt = format!(
-                "{question}\n\nCurrent {lang} file:\n```\n{code}\n```");
+                "{question}\n\nCurrent {lang} file context:\n{code}");
             let r = ai_chat(&cfg, false,
                 "You are the AI inside Legend Type CLI, a terminal editor. Be concise and practical. Use code blocks for code.",
                 &[("user".into(), prompt)], 2048);
@@ -1276,8 +1528,9 @@ impl Editor {
             idx += line.chars().count() + 1;
         }
         let idx = idx.min(chars.len());
-        let prefix: String = chars[idx.saturating_sub(3000)..idx].iter().collect();
-        let suffix: String = chars[idx..(idx + 1000).min(chars.len())].iter().collect();
+        let context = cursor_context(&text, idx,
+            ai_input_token_cap(&self.cfg, true));
+        let prefix = context.split("<CURSOR>").next().unwrap_or("");
         if prefix.trim().is_empty() { return; }
         let lang = lang_for_path(b.path.as_deref()).name.to_string();
         let cfg = self.cfg.clone();
@@ -1286,7 +1539,7 @@ impl Editor {
         self.set_status(format!("{} completing...", ai_provider_label(&self.cfg)));
         std::thread::spawn(move || {
             let prompt = format!(
-                "Complete the {lang} code at <CURSOR>. Output ONLY the code that goes at the cursor, no explanation, no markdown fences. Keep it short (a few lines max).\n\n{prefix}<CURSOR>{suffix}");
+                "Complete the {lang} code at <CURSOR>. Output ONLY the code that goes at the cursor, no explanation, no markdown fences. Keep it short (a few lines max).\n\n{context}");
             let r = ai_chat(&cfg, true,
                 "You are a code autocomplete engine. Output only code.",
                 &[("user".into(), prompt)], 256)
@@ -2578,6 +2831,7 @@ fn main() -> io::Result<()> {
         scroll_row: 0, scroll_x: 0, view_rows: Vec::new(), view_top: 1, view_left: 0,
         gutter: 1, quit: false, ai_chat_rx: None, ai_suggest_rx: None,
         ai_suggestion: None, ai_last_edit: None,
+        ai_index_cache: AiIndexCache::default(),
     };
     if ed.cfg.vim_keys { ed.vim_normal = true; }
 
@@ -2715,5 +2969,63 @@ mod tests {
         assert_eq!(b.selected_text().unwrap(), "hello");
         assert!(b.delete_selection());
         assert_eq!(b.lines[0], "");
+    }
+
+    #[test]
+    fn big_file_ai_context() {
+        // Autocomplete window: 100 lines before, 20 after the cursor line.
+        let text: String = (1..=500).map(|i| format!("line{i} = {i}\n")).collect();
+        let cursor: usize = (1..250).map(|i| format!("line{i} = {i}\n").chars().count()).sum::<usize>() + 4;
+        let ctx = cursor_context(&text, cursor, 2500);
+        assert!(ctx.contains("line150"), "100 lines before cursor included");
+        assert!(!ctx.contains("line149 ="), "older lines left out");
+        assert!(ctx.contains("line270"), "20 lines after cursor included");
+        assert!(!ctx.contains("line271 ="), "farther suffix left out");
+        assert!(ctx.contains("<CURSOR>"));
+        assert!(estimate_tokens(&ctx) <= 2500);
+        // Huge single line still fits the cap and keeps the cursor.
+        let huge = "x".repeat(200_000);
+        let ctx = cursor_context(&huge, 100_000, 2500);
+        assert!(ctx.contains("<CURSOR>"));
+        assert!(estimate_tokens(&ctx) <= 2500);
+        // Chat context: outline + relevant chunk, not the whole file.
+        let mut big = String::from("def alpha():\n    pass\n");
+        for i in 0..400 { big += &format!("# filler {i}\n"); }
+        big += "def zebra_handler():\n    return 'zebra'\n";
+        for i in 0..400 { big += &format!("# more filler {i}\n"); }
+        let mut cache = AiIndexCache::default();
+        let ctx = ai_file_context(&mut cache, "big.py", &big, "Python",
+            "what does zebra_handler do?", Some(0), 5000);
+        assert!(ctx.contains("Outline:"), "outline sent for big file");
+        assert!(ctx.contains("zebra_handler"), "relevant section sent");
+        assert!(ctx.contains("omitted"), "omission is stated");
+        assert!(estimate_tokens(&ctx) <= 5000);
+        assert_eq!(cache.builds, 1);
+        // Second ask reuses the cached index; an edit rebuilds it.
+        let _ = ai_file_context(&mut cache, "big.py", &big, "Python",
+            "zebra again?", None, 5000);
+        assert_eq!(cache.builds, 1, "index cached between asks");
+        let changed = format!("{big}def omega():\n    pass\n");
+        let _ = ai_file_context(&mut cache, "big.py", &changed, "Python",
+            "omega?", None, 5000);
+        assert_eq!(cache.builds, 2, "edit invalidates the cached index");
+        // Small files still go whole.
+        let small = ai_file_context(&mut cache, "s.py", "print(1)\n", "Python", "hi", None, 5000);
+        assert!(small.contains("print(1)"));
+        // Per-provider caps: Groq is the tightest cloud cap.
+        let mut cfg = Config::default();
+        assert_eq!(ai_input_token_cap(&cfg, false), 5000);
+        assert_eq!(ai_input_token_cap(&cfg, true), 2500);
+        cfg.ai_provider = "gemini".into();
+        assert!(ai_input_token_cap(&cfg, false) > ai_input_token_cap(&Config::default(), false));
+        // History trimming drops oldest first, keeps the newest.
+        let msgs: Vec<(String, String)> = (0..10)
+            .map(|i| ("user".into(), format!("msg{i} {}", "y".repeat(4000)))).collect();
+        let trimmed = trim_messages_to_cap("sys", &msgs, 5000);
+        assert!(trimmed.len() < msgs.len());
+        assert!(trimmed.last().unwrap().1.contains("msg9"), "newest kept");
+        assert!(!trimmed.iter().any(|(_, c)| c.contains("msg0 ")), "oldest dropped first");
+        let total: usize = trimmed.iter().map(|(_, c)| estimate_tokens(c)).sum();
+        assert!(total <= 5000);
     }
 }
