@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const VERSION: &str = "1.2.0";
+const VERSION: &str = "1.2.1";
 const REPO: &str = "mathurMaster47/LegendTypeCLI";
 
 // ---------- colours ----------
@@ -360,6 +360,7 @@ fn lang_for_path(p: Option<&Path>) -> Lang {
         "yml" | "yaml" => Lang { name: "YAML", keywords: "true false null yes no on off", line_comment: "#", block: None },
         "toml" | "ini" | "cfg" | "conf" => Lang { name: "TOML", keywords: "true false", line_comment: "#", block: None },
         "xml" | "svg" => Lang { name: "XML", keywords: "", line_comment: "", block: Some(("<!--", "-->")) },
+        _ if matches!(fname.as_str(), ".bashrc" | ".bash_profile" | ".bash_aliases" | ".zshrc" | ".profile") => Lang { name: "Shell", keywords: "if then else elif fi for while do done case esac function return echo export local readonly source set shift exit in", line_comment: "#", block: None },
         _ if fname == "makefile" => Lang { name: "Makefile", keywords: "all clean install", line_comment: "#", block: None },
         _ if fname.starts_with("dockerfile") => Lang { name: "Dockerfile", keywords: "FROM RUN COPY ADD CMD ENTRYPOINT ENV ARG WORKDIR EXPOSE USER VOLUME", line_comment: "#", block: None },
         _ => Lang { name: "Text", keywords: "", line_comment: "", block: None },
@@ -431,6 +432,7 @@ fn highlight_line(line: &str, lang: &Lang, in_block_start: bool) -> (Vec<Kind>, 
         }
         if c.is_alphabetic() || c == '_' || c == '$' || c == '@' {
             let start = i;
+            i += 1; // always advance past $/@ prefix, else $- $HOME @x loop forever
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-' && lang.name == "CSS") {
                 i += 1;
             }
@@ -2945,6 +2947,19 @@ mod tests {
         let (kinds, _) = highlight_line("x = \"s\" + 42", &lang, false);
         assert!(kinds.contains(&Kind::Str));
         assert!(kinds.contains(&Kind::Number));
+    }
+    #[test]
+    fn highlight_dollar_and_at_always_advance() {
+        // Regression: $/@ started a "word" whose scan never advanced past
+        // the prefix char, hanging draw on any .bashrc (case $- in).
+        assert_eq!(lang_for_path(Some(Path::new(".bashrc"))).name, "Shell");
+        for name in ["a.sh", ".bashrc", "a.py", "a.txt"] {
+            let lang = lang_for_path(Some(Path::new(name)));
+            for line in ["case $- in", "echo $HOME $@ $$ $? $# $(pwd) $", "@decorator", "mail a@b.com @", "# don't do anything"] {
+                let (kinds, _) = highlight_line(line, &lang, false);
+                assert_eq!(kinds.len(), line.chars().count(), "{name}: {line}");
+            }
+        }
     }
     #[test]
     fn run_commands() {

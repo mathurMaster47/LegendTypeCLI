@@ -1,6 +1,6 @@
 [package]
 name="legend-type-cli"
-version="1.2.0"
+version="1.2.1"
 edition="2021"
 description="Legend Type CLI - terminal editor, zero AI, everything configurable"
 
